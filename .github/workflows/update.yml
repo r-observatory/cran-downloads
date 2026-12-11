@@ -22,7 +22,58 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # GitHub has been starting this schedule many hours late, so the
+  # observe.rstats.dev origin also starts it on time, with workflow_dispatch
+  # (ops/scheduler in r-observatory/data). A scheduled run that arrives after
+  # one of those has done the work stands down here, so the work runs once.
+  # When the origin is down there is no on-time run, and the late scheduled run
+  # does the work as it always did.
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      proceed: ${{ steps.check.outputs.proceed }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          SELF: ${{ github.run_id }}
+          # The crons the origin also starts, separated by semicolons, and how
+          # recent its run must be for a late scheduled one to stand down: a
+          # little under the gap between this workflow's runs.
+          TAKEN_OVER: "0 7 * * *"
+          WITHIN_MIN: "1380"
+        run: |
+          set -euo pipefail
+          decide() { echo "proceed=$1" >> "$GITHUB_OUTPUT"; echo "$2"; exit 0; }
+          [ "$EVENT" = schedule ] || decide true "Started by $EVENT, so it runs."
+          case ";$TAKEN_OVER;" in
+            *";$SCHEDULE;"*) ;;
+            *) decide true "The '$SCHEDULE' cron is not started off GitHub, so it runs." ;;
+          esac
+          # Fail OPEN. Standing down only saves a duplicate run, so an Actions
+          # API blip must not be what throws a run away.
+          since=$(date -u -d "-$WITHIN_MIN minutes" +%Y-%m-%dT%H:%M:%SZ)
+          ONTIME=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow update.yml \
+                     --event workflow_dispatch --created ">=$since" --limit 50 \
+                     --json databaseId,status,conclusion \
+                     --jq "[.[] | select(.databaseId != $SELF) | select(.status != \"completed\" or .conclusion == \"success\")] | length" \
+                     2>/dev/null) || ONTIME=""
+          case "$ONTIME" in
+            ''|*[!0-9]*) decide true "Could not read the run history, so it runs rather than risk the slot." ;;
+          esac
+          if [ "$ONTIME" -gt 0 ]; then
+            decide false "A run started off GitHub since $since has done or is doing this work, so this late one stands down."
+          fi
+          decide true "No run started off GitHub since $since, so it runs."
+
   update:
+    needs: guard
+    if: ${{ !cancelled() && needs.guard.outputs.proceed != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
