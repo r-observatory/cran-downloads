@@ -212,7 +212,7 @@ The pipeline's own state. Dates with fewer than 20,000 packages are refetched by
 
 ## License
 
-The pipeline code in this repository is proprietary. Copyright (c) 2026 HJJB, LLC. All rights reserved; see [LICENSE](LICENSE). The download counts originate from the [cranlogs API](https://cranlogs.r-pkg.org/) and the logs of Posit's CRAN mirror; please respect their terms.
+Download data is sourced from the [cranlogs API](https://cranlogs.r-pkg.org/), which provides logs from the RStudio CRAN mirror. This repository provides the pipeline infrastructure and daily snapshots. Please respect the cranlogs API terms of use and rate limits.
 
 ## Feedback
 
