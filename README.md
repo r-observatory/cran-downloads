@@ -210,6 +210,10 @@ The pipeline's own state. Dates with fewer than 20,000 packages are refetched by
 | `attempted_on` | TEXT | Day of the last refetch |
 | `pkg_count` | INTEGER | Distinct packages stored for `date` after that refetch |
 
+### `data_dictionary`
+
+What each table and column means. In every file the run writes; a past year's shard gets it when it is next replaced.
+
 ## License
 
 Download data is sourced from the [cranlogs API](https://cranlogs.r-pkg.org/), which provides logs from the RStudio CRAN mirror. This repository provides the pipeline infrastructure and daily snapshots. Please respect the cranlogs API terms of use and rate limits.

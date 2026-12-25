@@ -25,6 +25,7 @@ helpers_dir <- tryCatch(
   }
 )
 source(file.path(helpers_dir, "helpers.R"))
+source(file.path(helpers_dir, "dictionary.R"))
 
 # ---------------------------------------------------------------------------
 # CLI: output directory for changed shards + manifest
@@ -628,16 +629,22 @@ for (yr in changed_years) {
   check_shard_not_shrunk(shard_name, shard_stats(shard_out), published)
 }
 
-# ===========================================================================
-# 8. Write manifest.json
-# ===========================================================================
-cat("\n=== 8. Write manifest ===\n")
-
 changed_shards <- c(
   "downloads-recent.db",
   "downloads-summary.db",
   sprintf("downloads-%04d.db", changed_years)
 )
+
+# What each table and column means, from dictionary.csv, in every file written
+# above. The year shards this run leaves alone are not rewritten for it.
+cat("\n=== 7b. Data dictionary ===\n")
+describe_files(file.path(out_dir, changed_shards),
+               file.path(helpers_dir, "..", "dictionary.csv"))
+
+# ===========================================================================
+# 8. Write manifest.json
+# ===========================================================================
+cat("\n=== 8. Write manifest ===\n")
 
 tag <- sprintf("v%s", format(Sys.time(), "%Y%m%d-%H%M%S", tz = "UTC"))
 
