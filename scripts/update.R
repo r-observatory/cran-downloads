@@ -637,10 +637,15 @@ for (yr in changed_years) {
   check_shard_not_shrunk(shard_name, shard_stats(shard_out), published)
 }
 
+# The order in which the files go up. The next run takes the last day of the
+# recent file for the last day there is. So that file goes up after the year
+# files, and those go up oldest first: a run that stops in between is then made
+# up for by the next one. The other way round, a run that stops on 1 January
+# would leave 31 December out of the old year's file for good.
 changed_shards <- c(
+  sprintf("downloads-%04d.db", sort(changed_years)),
   "downloads-recent.db",
-  "downloads-summary.db",
-  sprintf("downloads-%04d.db", changed_years)
+  "downloads-summary.db"
 )
 
 # What each table and column means, from dictionary.csv, in every file written

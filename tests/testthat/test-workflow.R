@@ -27,7 +27,7 @@ test_that("a missing description fails a pull request and not the daily run", {
 
 # The publish step as GitHub runs it, against the fake release of helper-publish.R.
 .publish_step <- "Publish changed shards to \"current\" release"
-.shards <- c("downloads-recent.db", "downloads-summary.db", "downloads-2026.db", "downloads-2027.db")
+.shards <- c("downloads-2026.db", "downloads-2027.db", "downloads-recent.db", "downloads-summary.db")
 .old <- list("downloads-2025.db" = "past year", "downloads-2026.db" = "old year",
              "downloads-recent.db" = "old recent", "downloads-summary.db" = "old summary",
              "manifest.json" = "{}")
@@ -56,7 +56,7 @@ test_that("a changed shard that is not on disk is a warning, and the rest goes u
   r <- run_step(.publish_step, local_checkout(files[names(files) != "downloads-2026.db"]))
   expect_identical(r$status, 0L)
   expect_true("WARNING: downloads-2026.db listed in manifest but not present on disk" %in% r$log)
-  expect_identical(uploads(gh$calls()), c(.shards[-3], "manifest.json"))
+  expect_identical(uploads(gh$calls()), c(.shards[-1], "manifest.json"))
   expect_equal(gh$text("downloads-2026.db"), "old year")
 })
 
@@ -72,7 +72,7 @@ test_that("an upload that fails takes nothing off the release and fails the job"
   gh <- local_fake_gh(.old, fail = "upload-incoming-downloads-recent.db.part")
   r <- run_step(.publish_step, local_checkout(.new_out()))
   expect_gt(r$status, 0L)
-  expect_setequal(gh$names(), names(.old))
+  expect_setequal(gh$names(), c(names(.old), "downloads-2027.db"))
   expect_equal(gh$text("downloads-recent.db"), "old recent")
   expect_equal(gh$text("manifest.json"), "{}")
 })
