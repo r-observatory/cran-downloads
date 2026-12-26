@@ -112,9 +112,13 @@ jobs:
           mkdir -p out
           Rscript scripts/update.R out/
 
+      # scripts/publish.R uploads each file under a temporary name, checks it, and
+      # only then deletes the old one, so a failed call never leaves the release
+      # without a file the next run starts from.
       - name: Publish changed shards to "current" release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
 
@@ -127,15 +131,18 @@ jobs:
               --latest
           fi
 
+          # The manifest last, so a failed upload leaves the prior one in place.
+          FILES=()
           CHANGED=$(jq -r '.changed_shards[]' out/manifest.json)
-          for asset in $CHANGED manifest.json; do
+          for asset in $CHANGED; do
             if [ -f "out/$asset" ]; then
-              echo "Uploading $asset..."
-              gh release upload current "out/$asset" --clobber
+              FILES+=("$asset")
             else
               echo "WARNING: $asset listed in manifest but not present on disk"
             fi
           done
+          FILES+=(manifest.json)
+          Rscript scripts/publish.R out current "${FILES[@]}"
 
       - name: Update last run timestamp
         continue-on-error: true
