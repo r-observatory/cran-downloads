@@ -128,8 +128,8 @@ test_that("release_asset_names reads one asset name per line", {
   expect_equal(release_asset_names(character(0), 0L), character(0))
 })
 
-test_that("release_asset_names reads a release that does not exist yet as no assets", {
-  expect_equal(release_asset_names("release not found", 1L), character(0))
+test_that("release_asset_names stops on any failure, for the release is known to exist", {
+  expect_error(release_asset_names("release not found", 1L), "could not list the assets")
 })
 
 test_that("update.R compares each exported year shard with the published one", {
