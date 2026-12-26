@@ -241,7 +241,7 @@ The run fetches those packages from `backfill_from` to yesterday after the daily
 
 ### When a file is missing from the release
 
-`scripts/publish.R` puts each file on the release under the temporary name `incoming-<file>.part`, and deletes the old one only when the new one is whole. A run that stops before it has renamed the new file fails, and the next run starts by renaming it. The year shards go up before `downloads-recent.db`, so a run that stops between them loses no day.
+`scripts/publish.R` puts each file on the release under the temporary name `incoming-<file>.<start of its sha256>.part`, and deletes the old one only when the new one is whole. A run that stops before it has renamed the new file fails, and the next run starts by renaming it. The year shards go up before `downloads-recent.db`, so a run that stops between them loses no day.
 
 Every run starts from `downloads-recent.db`, and stops when the release does not have it. Then build it again from the year shards of the last 400 days (until early February there are three):
 

@@ -26,6 +26,7 @@ jobs:
             any::withr
             any::yaml
 
-      # Without SKIP_DICTIONARY_TEST: a column without a description stops here.
+      # Without SKIP_DICTIONARY_TEST and SKIP_PUBLISH_TESTS: a column without a
+      # description stops here, and so does a fault in the publishing.
       - name: Run tests
         run: Rscript tests/testthat.R

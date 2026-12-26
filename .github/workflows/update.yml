@@ -110,6 +110,8 @@ jobs:
         env:
           # A missing description must not cost the day; test.yml fails on it.
           SKIP_DICTIONARY_TEST: "true"
+          # Nor must a test of the publishing that a new runner image breaks.
+          SKIP_PUBLISH_TESTS: "true"
         run: Rscript tests/testthat.R
 
       - name: Run update script

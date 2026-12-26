@@ -4,15 +4,34 @@
 
 PUB_REPO <- "o/r"
 
+# The daily job sets this. What these tests need of the runner (its shell, its R)
+# can change with a new image, and that must not cost the day. test.yml runs them.
+skip_publish_tests <- function() {
+  testthat::skip_if(nzchar(Sys.getenv("SKIP_PUBLISH_TESTS")), "SKIP_PUBLISH_TESTS is set")
+}
+
+# The name publish.R gives an upload of `text` until it is in place.
+temp_name <- function(name, text) {
+  path <- tempfile()
+  on.exit(unlink(path))
+  writeBin(charToRaw(text), path)
+  sprintf("incoming-%s.%s.part", name, substr(file_sha256(path), 1, 16))
+}
+# Such an upload as an earlier run left it, for local_fake_gh().
+leftover <- function(name, text) stats::setNames(list(text), temp_name(name, text))
+
 # The fake release: assets/<id> holds an asset's bytes and names/<id> its name.
 # An operation listed in `fail` exits 1: "release", "list", "upload", "DELETE",
-# "PATCH". "release-once", "list-once" and "PATCH-once" fail the first time only,
-# and "release-502" answers with that status. "upload-<name>" fails the upload of
-# that one file, "DELETE-<id>" the delete of that one asset. "upload-short"
-# stores other bytes and exits 0, "upload-half" leaves an unfinished asset and
-# exits 1, "DELETE-lost" deletes and exits 1, "PATCH-noop" exits 0 without
-# renaming, "PATCH-lost" renames and exits 1. With "late" the first listing after
-# each upload and rename is the one from before it.
+# "PATCH". With "-once" ("release-once", ...) it fails the first time only.
+# "release-502" answers with that status, and "release-404-once" says at first
+# that there is no release. "upload-<file>" fails the upload of that one file,
+# "DELETE-<id>" the delete of that one asset. "upload-short" stores other bytes
+# and exits 0, "upload-half" leaves an unfinished asset and exits 1,
+# "upload-lost" stores the file and exits 1, "DELETE-lost" deletes and exits 1,
+# "PATCH-noop" exits 0 without renaming, "PATCH-lost" renames and exits 1. With
+# "late" the first listing after each upload and rename is the one from before
+# it. "digest-late" leaves the sha256 out of the first five listings, "digest-none"
+# out of all.
 FAKE_GH <- c(
   "#!/bin/sh",
   "d=\"$FAKE_GH_DIR\"",
@@ -25,11 +44,14 @@ FAKE_GH <- c(
   "  else shasum -a 256 \"$1\" | cut -d' ' -f1; fi",
   "}",
   "listing() {",
+  "  if fails digest-none; then hide=1; else hide=; fi",
+  "  if fails digest-late && [ \"$(grep -c '^api --paginate' \"$d/calls.log\")\" -le 5 ]; then hide=1; fi",
   "  for f in \"$d\"/assets/*; do",
   "    [ -f \"$f\" ] || continue",
   "    id=$(basename \"$f\")",
-  "    printf '%s\\t%s\\t%s\\t%s\\tsha256:%s\\n' \"$id\" \"$(cat \"$d/names/$id\")\" \\",
-  "      \"$(wc -c < \"$f\" | tr -d ' ')\" \"$(cat \"$d/states/$id\")\" \"$(sha \"$f\")\"",
+  "    if [ -n \"$hide\" ]; then sum=; else sum=\"sha256:$(sha \"$f\")\"; fi",
+  "    printf '%s\\t%s\\t%s\\t%s\\t%s\\n' \"$id\" \"$(cat \"$d/names/$id\")\" \\",
+  "      \"$(wc -c < \"$f\" | tr -d ' ')\" \"$(cat \"$d/states/$id\")\" \"$sum\"",
   "  done",
   "}",
   "late() { if fails late; then listing > \"$d/stale\"; fi; }",
@@ -52,7 +74,7 @@ FAKE_GH <- c(
   "  'api -i')",
   "    if fails release || once release; then exit 1; fi",
   "    if fails release-502; then printf 'HTTP/2.0 502 Bad Gateway\\r\\n\\r\\n'; exit 1; fi",
-  "    if [ -f \"$d/no-release\" ]; then printf 'HTTP/2.0 404 Not Found\\r\\n\\r\\n'; exit 1; fi",
+  "    if [ -f \"$d/no-release\" ] || once release-404; then printf 'HTTP/2.0 404 Not Found\\r\\n\\r\\n'; exit 1; fi",
   "    printf 'HTTP/2.0 200 OK\\r\\nServer: github.com\\r\\n\\r\\n77\\n'; exit 0 ;;",
   "  'api --paginate')",
   "    if fails list || once list; then exit 1; fi",
@@ -61,20 +83,22 @@ FAKE_GH <- c(
   "  'release upload')",
   "    [ \"$5 $6\" = \"--repo $FAKE_GH_REPO\" ] || exit 1",
   "    name=$(basename \"$4\")",
+  "    file=$(echo \"$name\" | sed 's/^incoming-//; s/[.][0-9a-f]*[.]part$//')",
   "    ls \"$(dirname \"$4\")\" >> \"$d/staged.log\"",
-  "    if fails upload || fails \"upload-$name\"; then exit 1; fi",
+  "    if fails upload || fails \"upload-$file\"; then exit 1; fi",
   "    if taken \"$name\"; then exit 1; fi",
   "    late",
   "    id=$(cat \"$d/next_id\"); echo $((id + 1)) > \"$d/next_id\"",
   "    if fails upload-short || fails upload-half; then echo cut > \"$d/assets/$id\"; else cp \"$4\" \"$d/assets/$id\"; fi",
   "    printf '%s\\n' \"$name\" > \"$d/names/$id\"; echo uploaded > \"$d/states/$id\"",
   "    if fails upload-half; then echo starter > \"$d/states/$id\"; exit 1; fi",
+  "    if fails upload-lost; then exit 1; fi",
   "    exit 0 ;;",
   "  'api -X')",
   "    id=$(basename \"$4\")",
   "    if [ ! -f \"$d/assets/$id\" ]; then echo 'gh: Not Found (HTTP 404)' >&2; exit 1; fi",
   "    if [ \"$3\" = DELETE ]; then",
-  "      if fails DELETE || fails \"DELETE-$id\"; then exit 1; fi",
+  "      if fails DELETE || once DELETE || fails \"DELETE-$id\"; then exit 1; fi",
   "      rm \"$d/assets/$id\" \"$d/names/$id\" \"$d/states/$id\"",
   "      if fails DELETE-lost; then exit 1; fi",
   "      exit 0",
@@ -99,6 +123,7 @@ FAKE_GH <- c(
 # stand-in too, which only logs: a step's first run would push a tag.
 local_fake_gh <- function(assets = list(), fail = character(0), states = list(),
                           release = TRUE, env = parent.frame()) {
+  skip_publish_tests()
   dir <- withr::local_tempdir(.local_envir = env)
   bin <- file.path(dir, "bin")
   for (sub in c("bin", "assets", "names", "states")) dir.create(file.path(dir, sub))
@@ -136,7 +161,7 @@ local_fake_gh <- function(assets = list(), fail = character(0), states = list(),
 
 # The names of the files uploaded, in order, as they are called on the release.
 uploads <- function(calls) {
-  sub("^release upload \\S+ \\S*/incoming-(\\S+)[.]part .*$", "\\1",
+  sub("^release upload \\S+ \\S*/incoming-(\\S+)[.][0-9a-f]+[.]part .*$", "\\1",
       grep("^release upload ", calls, value = TRUE))
 }
 
@@ -163,11 +188,11 @@ local_checkout <- function(files = list(), env = parent.frame()) {
 }
 
 # Runs that step in `root` as GitHub does, against the fake gh on PATH.
-run_step <- function(name, root) {
-  writeLines(workflow_script(name), file.path(root, "step.sh"))
+run_step <- function(name, root, file = "update.yml") {
+  writeLines(workflow_script(name, file), file.path(root, "step.sh"))
   withr::local_dir(root)
   withr::local_path(R.home("bin"), action = "suffix")
-  withr::local_envvar(GH_REPO = PUB_REPO, GITHUB_STEP_SUMMARY = "")
+  withr::local_envvar(GH_REPO = PUB_REPO, GITHUB_STEP_SUMMARY = "", PUBLISH_PAUSE = "0")
   log <- suppressWarnings(system2("bash", c("--noprofile", "--norc", "-e", "-o", "pipefail", "step.sh"),
                                   stdout = TRUE, stderr = TRUE))
   status <- attr(log, "status")

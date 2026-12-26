@@ -2,6 +2,8 @@
 # year to the next. update.R looks at the last day of the recent file to know which days and which
 # year files a run needs, so the order in which the files go up decides whether a day can be lost.
 
+skip_publish_tests()
+
 .pkgs <- "boot,cli,hespdiv,laterR"  # what fixtures/cran-repo lists
 .days <- function(from, to) format(seq(as.Date(from), as.Date(to), by = 1))
 .held <- function(days) data.frame(package = "cli", date = days, count = seq_along(days) + 90L)
@@ -61,7 +63,7 @@ expect_no_day_lost <- function(held, first) {
   files <- jsonlite::read_json(file.path(root, "out", "manifest.json"), simplifyVector = TRUE)$changed_shards
   for (file in setdiff(files[-1], "downloads-summary.db")) {
     info <- paste("the run of", first, "stopped at", file)
-    gh <- local_fake_gh(before, fail = sprintf("upload-incoming-%s.part", file))
+    gh <- local_fake_gh(before, fail = paste0("upload-", file))
     expect_gt(run_step(step, root)$status, 0L)
     gh$fail(character(0))
     expect_identical(run_step(step, .updated_on(format(as.Date(first) + 1L)))$status, 0L)

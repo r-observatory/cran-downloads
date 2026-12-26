@@ -1,6 +1,8 @@
 # scripts/publish.R against a fake gh on PATH that keeps a release in a
 # directory and logs every call (helper-publish.R).
 
+skip_publish_tests()
+
 if (!exists("publish_release", mode = "function")) {
   .candidates <- c(
     file.path(getwd(), "scripts", "publish.R"),
@@ -13,9 +15,10 @@ if (!exists("publish_release", mode = "function")) {
 PUB_DB  <- "counts.db"
 PUB_MAN <- "manifest.json"
 PUB_NEW <- "counts-2027.db"
-PUB_DB_TEMP  <- "incoming-counts.db.part"
-PUB_MAN_TEMP <- "incoming-manifest.json.part"
-PUB_NEW_TEMP <- "incoming-counts-2027.db.part"
+# What this run's files are called until they are in place.
+PUB_DB_TEMP  <- temp_name(PUB_DB, "new database")
+PUB_MAN_TEMP <- temp_name(PUB_MAN, "{\"new\": true}")
+PUB_NEW_TEMP <- temp_name(PUB_NEW, "new year")
 
 # An out dir holding this run's database, manifest and first file of a new year.
 local_out <- function(env = parent.frame()) {
@@ -58,9 +61,9 @@ rename_call <- function(id, name) sprintf("api -X PATCH %s -f name=%s", asset_ap
 writes <- function(calls) grep("^release upload | -X (DELETE|PATCH) ", calls, value = TRUE)
 
 test_that("no download pattern in use matches a temporary name", {
-  expect_equal(publish_temp_name(PUB_DB), PUB_DB_TEMP)
-  expect_equal(publish_temp_name(PUB_MAN), PUB_MAN_TEMP)
-  expect_equal(publish_temp_name(PUB_NEW), PUB_NEW_TEMP)
+  sha256 <- strrep("0123456789abcdef", 4)
+  expect_equal(publish_temp_name(PUB_DB, sha256), "incoming-counts.db.0123456789abcdef.part")
+  expect_match(PUB_DB_TEMP, "^incoming-counts[.]db[.][0-9a-f]{16}[.]part$")
   patterns <- c(PUB_DB, PUB_MAN, PUB_NEW, "*.db", "*.json", "counts*", "counts.db*", "counts-*.db",
                 "manifest*")
   for (p in patterns) {
@@ -128,6 +131,32 @@ test_that("another release takes the files it is given under its own tag", {
     upload_call(out, PUB_NEW_TEMP, "snapshot-2026-11"), rename_call(505, PUB_NEW)))
   expect_setequal(gh$names(), c(PUB_DB, PUB_MAN, PUB_NEW))
   expect_equal(gh$text(PUB_NEW), "new year")
+})
+
+# copr-downloads on 2026-11-25, HTTP 502; cran-subjects on the same day, HTTP 500.
+test_that("a delete that fails once is made again, and the run goes on", {
+  gh <- local_fake_gh(OLD_RELEASE, fail = "DELETE-once")
+  out <- local_out()
+  expect_identical(publish(out)$status, 0L)
+  expect_identical(writes(gh$calls()), c(
+    upload_call(out, PUB_DB_TEMP), delete_call(501), delete_call(501), rename_call(503, PUB_DB),
+    upload_call(out, PUB_MAN_TEMP), delete_call(502), rename_call(504, PUB_MAN)))
+  expect_setequal(gh$names(), c(PUB_DB, PUB_MAN))
+  expect_equal(gh$text(PUB_DB), "new database")
+})
+
+# gh sends an upload again after a network error. When the first one had arrived, it then reports that
+# the name is taken.
+test_that("an upload reported as failed that the release shows whole is used", {
+  gh <- local_fake_gh(OLD_RELEASE, fail = "upload-lost")
+  out <- local_out()
+  r <- publish(out)
+  expect_identical(r$status, 0L)
+  expect_identical(writes(gh$calls()), c(
+    upload_call(out, PUB_DB_TEMP), delete_call(501), rename_call(503, PUB_DB),
+    upload_call(out, PUB_MAN_TEMP), delete_call(502), rename_call(504, PUB_MAN)))
+  expect_equal(gh$text(PUB_DB), "new database")
+  expect_equal(gh$text(PUB_MAN), "{\"new\": true}")
 })
 
 test_that("a failed upload deletes nothing", {
@@ -214,7 +243,7 @@ test_that("a failed delete leaves the upload on the release and names both comma
   out <- local_out()
   r <- publish(out)
   expect_identical(r$status, 1L)
-  expect_identical(writes(gh$calls()), c(upload_call(out, PUB_DB_TEMP), delete_call(501)))
+  expect_identical(writes(gh$calls()), c(upload_call(out, PUB_DB_TEMP), rep(delete_call(501), 3L)))
   expect_setequal(gh$names(), c(PUB_DB, PUB_MAN, PUB_DB_TEMP))
   expect_equal(gh$text(PUB_DB), "old database")
   expect_match(r$log, paste("gh api -X DELETE", asset_api(501)), fixed = TRUE)
@@ -223,7 +252,7 @@ test_that("a failed delete leaves the upload on the release and names both comma
 })
 
 test_that("an upload left beside its final asset is removed before the new upload", {
-  gh <- local_fake_gh(c(OLD_RELEASE, list("incoming-counts.db.part" = "stale")))
+  gh <- local_fake_gh(c(OLD_RELEASE, leftover(PUB_DB, "stale")))
   out <- local_out()
   r <- publish(out)
   expect_identical(r$status, 0L)
@@ -234,13 +263,12 @@ test_that("an upload left beside its final asset is removed before the new uploa
 })
 
 test_that("an upload left without its final asset stops the run before any write", {
-  gh <- local_fake_gh(list("manifest.json" = "{\"old\": true}",
-                           "incoming-counts.db.part" = "only copy"))
+  gh <- local_fake_gh(c(OLD_RELEASE[PUB_MAN], leftover(PUB_DB, "only copy")))
   out <- local_out()
   r <- publish(out)
   expect_identical(r$status, 1L)
   expect_length(writes(gh$calls()), 0L)
-  expect_equal(gh$text(PUB_DB_TEMP), "only copy")
+  expect_equal(gh$text(temp_name(PUB_DB, "only copy")), "only copy")
   expect_match(r$log, "Nothing was changed", fixed = TRUE)
   expect_match(r$log, sprintf("gh api -X PATCH %s -f name=%s", asset_api(502), PUB_DB),
                fixed = TRUE)
@@ -249,8 +277,8 @@ test_that("an upload left without its final asset stops the run before any write
 # On 1 January the new year's file has no old one. If its first upload broke off, the next run must
 # not wait for a person: what is left of the upload holds nothing.
 test_that("a half made upload left without its final asset is removed and never offered as the file", {
-  gh <- local_fake_gh(c(OLD_RELEASE, list("incoming-counts-2027.db.part" = "new y")),
-                      states = list("incoming-counts-2027.db.part" = "starter"))
+  left <- leftover(PUB_NEW, "new y")
+  gh <- local_fake_gh(c(OLD_RELEASE, left), states = stats::setNames(list("starter"), names(left)))
   out <- local_out()
   r <- publish(out, files = c(PUB_NEW, PUB_MAN))
   expect_identical(r$status, 0L)
@@ -262,11 +290,13 @@ test_that("a half made upload left without its final asset is removed and never 
   expect_match(r$log, "an unfinished upload", fixed = TRUE)
 })
 
-test_that("a new file whose upload broke off goes up with the next run", {
+test_that("what is left of an upload that broke off is removed, and the next run sends the file", {
   gh <- local_fake_gh(OLD_RELEASE, fail = "upload-half")
   files <- c(PUB_NEW, PUB_DB, PUB_MAN)
-  expect_identical(publish(local_out(), files = files)$status, 1L)
-  expect_setequal(gh$names(), c(PUB_DB, PUB_MAN, PUB_NEW_TEMP))
+  r <- publish(local_out(), files = files)
+  expect_identical(r$status, 1L)
+  expect_match(r$log, paste("uploading", PUB_NEW_TEMP, "failed; counts-2027.db was not touched"), fixed = TRUE)
+  expect_setequal(gh$names(), c(PUB_DB, PUB_MAN))
   expect_equal(gh$text(PUB_DB), "old database")
   gh$fail(character(0))
   expect_identical(publish(local_out(), files = files)$status, 0L)
@@ -276,32 +306,32 @@ test_that("a new file whose upload broke off goes up with the next run", {
 })
 
 test_that("a leftover that is gone already when it is deleted does not stop the run", {
-  gh <- local_fake_gh(c(OLD_RELEASE, list("incoming-counts.db.part" = "stale")), fail = "DELETE-lost")
+  gh <- local_fake_gh(c(OLD_RELEASE, leftover(PUB_DB, "stale")), fail = "DELETE-lost")
   expect_identical(publish(local_out())$status, 0L)
   expect_setequal(gh$names(), c(PUB_DB, PUB_MAN))
   expect_equal(gh$text(PUB_DB), "new database")
 })
 
 test_that("a leftover that cannot be deleted stops the run and names the command", {
-  gh <- local_fake_gh(c(OLD_RELEASE, list("incoming-counts.db.part" = "stale")), fail = "DELETE")
+  gh <- local_fake_gh(c(OLD_RELEASE, leftover(PUB_DB, "stale")), fail = "DELETE")
   out <- local_out()
   r <- publish(out)
   expect_identical(r$status, 1L)
-  expect_identical(writes(gh$calls()), delete_call(503))
+  expect_identical(writes(gh$calls()), rep(delete_call(503), 3L))
   expect_match(r$log, paste("gh api -X DELETE", asset_api(503)), fixed = TRUE)
 })
 
 # Which files a run publishes can change from one day to the next: after New Year no run touches the
 # old year's file, and nobody would hear that it is missing.
 test_that("a leftover of a file this run does not publish counts as well", {
-  gh <- local_fake_gh(c(OLD_RELEASE, list("incoming-counts-2026.db.part" = "only copy")))
+  gh <- local_fake_gh(c(OLD_RELEASE, leftover("counts-2026.db", "only copy")))
   r <- publish(local_out())
   expect_identical(r$status, 1L)
   expect_length(writes(gh$calls()), 0L)
   expect_match(r$log, sprintf("gh api -X PATCH %s -f name=counts-2026.db", asset_api(503)), fixed = TRUE)
 
-  gh <- local_fake_gh(c(OLD_RELEASE, list("counts-2026.db" = "last year",
-                                          "incoming-counts-2026.db.part" = "stale")))
+  gh <- local_fake_gh(c(OLD_RELEASE, list("counts-2026.db" = "last year"),
+                        leftover("counts-2026.db", "stale")))
   expect_identical(publish(local_out())$status, 0L)
   expect_setequal(gh$names(), c(PUB_DB, PUB_MAN, "counts-2026.db"))
   expect_equal(gh$text("counts-2026.db"), "last year")
@@ -321,18 +351,60 @@ test_that("a listing that is late is asked for again", {
   expect_equal(gh$text(PUB_MAN), "{\"new\": true}")
 })
 
-test_that("a listing that stays late deletes nothing", {
-  gh <- local_fake_gh(OLD_RELEASE, fail = "late")
+test_that("an upload the release never shows deletes nothing", {
+  gh <- local_fake_gh(OLD_RELEASE)
   out <- local_out()
-  r <- publish(out, attempts = 1L)
+  hides <- function(args) {
+    r <- gh_cli(args)
+    r$out <- grep("[.]part\t", r$out, value = TRUE, invert = TRUE)
+    r
+  }
+  r <- publish(out, gh = hides)
   expect_identical(r$status, 1L)
   expect_identical(writes(gh$calls()), upload_call(out, PUB_DB_TEMP))
   expect_equal(gh$text(PUB_DB), "old database")
+  expect_match(r$log, "the release does not show", fixed = TRUE)
+})
+
+# ---- the sha256, which GitHub can show later than the file ----
+
+test_that("a sha256 that is not there yet is waited for", {
+  gh <- local_fake_gh(OLD_RELEASE, fail = "digest-late")
+  r <- publish(local_out(), files = PUB_DB)
+  expect_identical(r$status, 0L)
+  expect_match(r$log, paste("waiting for the sha256 of", PUB_DB_TEMP), fixed = TRUE)
+  expect_no_match(r$log, "shows no sha256", fixed = TRUE)
+  expect_equal(gh$text(PUB_DB), "new database")
+})
+
+test_that("a sha256 that never comes is no difference, and a wrong size is one without it", {
+  gh <- local_fake_gh(OLD_RELEASE, fail = "digest-none")
+  r <- publish(local_out())
+  expect_identical(r$status, 0L)
+  expect_match(r$log, paste("GitHub shows no sha256 for", PUB_DB_TEMP, "yet; its size is right"), fixed = TRUE)
+  expect_equal(gh$text(PUB_DB), "new database")
+  expect_equal(gh$text(PUB_MAN), "{\"new\": true}")
+
+  gh <- local_fake_gh(OLD_RELEASE, fail = c("digest-none", "upload-short"))
+  expect_identical(publish(local_out())$status, 1L)
+  expect_setequal(gh$names(), c(PUB_DB, PUB_MAN))
+  expect_equal(gh$text(PUB_DB), "old database")
+})
+
+# The largest file of cran-downloads is 740 MB. Were GitHub slower with it than the wait, a check that
+# took the missing sha256 for a difference would stop that stream every day.
+test_that("the wait grows with the file, up to nine minutes", {
+  minutes <- function(size) sum(20 * seq_len(digest_checks(size, 3L) - 1L)) / 60
+  expect_equal(minutes(1e4), 2)
+  expect_equal(minutes(8.8e6), 2)
+  expect_equal(minutes(740e6), 560 / 60)
+  expect_equal(minutes(2e9), 560 / 60)
+  expect_false(is.unsorted(vapply(c(1, 100, 200, 400, 740) * 1e6, minutes, 0)))
 })
 
 test_that("a file that fails leaves the ones after it as they were, and the next run finishes", {
   gh <- local_fake_gh(c(OLD_RELEASE, list("totals.db" = "old totals")),
-                      fail = "upload-incoming-totals.db.part")
+                      fail = "upload-totals.db")
   files <- c(PUB_DB, "totals.db", PUB_MAN)
   run <- function() {
     out <- local_out()
@@ -387,14 +459,27 @@ test_that("a request for the release that fails is made again, and one that does
   gh <- local_fake_gh(release = FALSE)
   r <- publish(local_out())
   expect_identical(r$status, 1L)
-  expect_identical(gh$calls(), id_call())
+  expect_identical(gh$calls(), rep(id_call(), 3L))
   expect_match(r$log, "there is no release 'current'", fixed = TRUE)
+})
+
+test_that("a release made a moment ago that is not there yet is asked for again", {
+  gh <- local_fake_gh(fail = "release-404-once")
+  expect_identical(publish(local_out())$status, 0L)
+  expect_setequal(gh$names(), c(PUB_DB, PUB_MAN))
+})
+
+test_that("a first listing that fails is asked for again", {
+  gh <- local_fake_gh(OLD_RELEASE, fail = "list-once")
+  expect_identical(publish(local_out())$status, 0L)
+  expect_equal(gh$text(PUB_DB), "new database")
 })
 
 # ---- finishing what an earlier run left undone ----
 
 # Such a run deleted the old file and stopped before it renamed the new one.
-LEFT_RELEASE <- list("manifest.json" = "{\"old\": true}", "incoming-counts.db.part" = "whole database")
+LEFT_RELEASE <- c(OLD_RELEASE[PUB_MAN], leftover(PUB_DB, "whole database"))
+LEFT_TEMP <- names(LEFT_RELEASE)[2]
 
 test_that("a whole upload left without its final asset is put in place, and nothing else is touched", {
   gh <- local_fake_gh(LEFT_RELEASE)
@@ -403,13 +488,11 @@ test_that("a whole upload left without its final asset is put in place, and noth
   expect_identical(gh$calls(), c(id_call(), list_call, rename_call(502, PUB_DB), list_call))
   expect_setequal(gh$names(), c(PUB_DB, PUB_MAN))
   expect_equal(gh$text(PUB_DB), "whole database")
-  expect_match(r$log, "incoming-counts.db.part (asset 502), left by an earlier run, is now counts.db",
-               fixed = TRUE)
+  expect_match(r$log, paste(LEFT_TEMP, "(asset 502), left by an earlier run, is now counts.db"), fixed = TRUE)
 })
 
 test_that("every such upload is put in place, whatever its file, and the publish then goes on", {
-  gh <- local_fake_gh(c(LEFT_RELEASE, list("incoming-counts-2026.db.part" = "last year",
-                                           "incoming-counts-2027.db.part" = "this year")))
+  gh <- local_fake_gh(c(LEFT_RELEASE, leftover("counts-2026.db", "last year"), leftover(PUB_NEW, "this year")))
   expect_identical(finish()$status, 0L)
   expect_setequal(gh$names(), c(PUB_DB, PUB_MAN, "counts-2026.db", PUB_NEW))
   expect_equal(gh$text("counts-2026.db"), "last year")
@@ -442,26 +525,71 @@ test_that("with no release yet, or nothing left, it ends at once without a word"
   expect_identical(gh$calls(), c(id_call("snapshot-2026-11"), list_call))
 })
 
-# The next publish removes these, except the last pair: nobody can tell which of the two is right.
-test_that("an unfinished upload, an empty one, one whose file is in place and one of two are left alone", {
-  left <- function(release, ...) {
+test_that("what is of no use is left for the next publish to remove, and the log says so", {
+  left <- function(release, why, ...) {
     gh <- local_fake_gh(release, ...)
     before <- gh$names()
-    expect_identical(finish(), list(status = 0L, log = ""))
+    r <- finish()
+    expect_identical(r$status, 0L)
+    expect_match(r$log, paste0("left by an earlier run, stays until the next publish: ", why), fixed = TRUE)
     expect_length(writes(gh$calls()), 0L)
     expect_identical(gh$names(), before)
+    expect_identical(publish(local_out())$status, 0L)
+    expect_setequal(gh$names(), c(PUB_DB, PUB_MAN))
+    expect_equal(gh$text(PUB_DB), "new database")
   }
-  left(LEFT_RELEASE, states = list("incoming-counts.db.part" = "starter"))
-  left(list("manifest.json" = "{}", "incoming-counts.db.part" = ""))
-  left(c(OLD_RELEASE, list("incoming-counts.db.part" = "stale")))
-  left(c(LEFT_RELEASE, LEFT_RELEASE[2]))
+  left(LEFT_RELEASE, "an unfinished upload", states = stats::setNames(list("starter"), LEFT_TEMP))
+  left(c(OLD_RELEASE[PUB_MAN], leftover(PUB_DB, "")), "an unfinished upload")
+  left(c(OLD_RELEASE, leftover(PUB_DB, "stale")), "counts.db is in place")
+  # A file that was new on the release, arrived damaged and could not be deleted.
+  left(c(OLD_RELEASE[PUB_MAN], stats::setNames(list("damaged"), LEFT_TEMP)),
+       "its sha256 is not the one in its name")
 })
 
-test_that("an empty upload left without its final asset does not stop the publish", {
-  gh <- local_fake_gh(list("manifest.json" = "{}", "incoming-counts.db.part" = ""))
+# An upload by hand can break off under the real name.
+test_that("an unfinished file under the real name does not count as in place", {
+  release <- c(OLD_RELEASE, leftover(PUB_DB, "whole database"))
+  gh <- local_fake_gh(release, states = list("counts.db" = "starter"))
+  expect_identical(publish(local_out())$status, 1L)
+  expect_length(writes(gh$calls()), 0L)
+  r <- finish()
+  expect_identical(r$status, 0L)
+  expect_identical(writes(gh$calls()), c(delete_call(501), rename_call(503, PUB_DB)))
+  expect_setequal(gh$names(), c(PUB_DB, PUB_MAN))
+  expect_equal(gh$text(PUB_DB), "whole database")
+
+  gh <- local_fake_gh(release, states = list("counts.db" = "starter"), fail = "DELETE")
+  r <- finish()
+  expect_identical(r$status, 1L)
+  expect_match(r$log, sprintf("gh api -X DELETE %s\n  gh api -X PATCH %s -f name=%s",
+                              asset_api(501), asset_api(503), PUB_DB), fixed = TRUE)
+})
+
+test_that("of two uploads of one file the later is put in place", {
+  gh <- local_fake_gh(c(OLD_RELEASE[PUB_MAN], leftover(PUB_DB, "first"), leftover(PUB_DB, "second")))
+  expect_identical(finish()$status, 0L)
+  expect_identical(writes(gh$calls()), rename_call(503, PUB_DB))
+  expect_equal(gh$text(PUB_DB), "second")
   expect_identical(publish(local_out())$status, 0L)
   expect_setequal(gh$names(), c(PUB_DB, PUB_MAN))
-  expect_equal(gh$text(PUB_DB), "new database")
+})
+
+# Without a sha256 it could be a damaged file. The first version of the script, in cran-subjects, had
+# none in the name.
+test_that("a file that cannot be compared stops the run, and is put in place by nobody else", {
+  releases <- list(LEFT_RELEASE, list("manifest.json" = "{}", "incoming-counts.db.part" = "whole database"))
+  for (i in 1:2) {
+    gh <- local_fake_gh(releases[[i]], fail = if (i == 1L) "digest-none" else character(0))
+    r <- finish()
+    expect_identical(r$status, 1L)
+    expect_length(writes(gh$calls()), 0L)
+    expect_match(r$log, sprintf("gh api -X PATCH %s -f name=%s", asset_api(502), PUB_DB), fixed = TRUE)
+    expect_identical(publish(local_out())$status, 1L)
+    expect_length(writes(gh$calls()), 0L)
+  }
+  gh <- local_fake_gh(LEFT_RELEASE, fail = "digest-late")
+  expect_identical(finish()$status, 0L)
+  expect_equal(gh$text(PUB_DB), "whole database")
 })
 
 test_that("a file that cannot be put in place fails the step, with the command", {
@@ -471,7 +599,7 @@ test_that("a file that cannot be put in place fails the step, with the command",
     r <- finish(summary_path = summary)
     expect_identical(r$status, 1L)
     expect_identical(unique(writes(gh$calls())), rename_call(502, PUB_DB))
-    expect_equal(gh$text(PUB_DB_TEMP), "whole database")
+    expect_equal(gh$text(LEFT_TEMP), "whole database")
     fix <- sprintf("gh api -X PATCH %s -f name=%s", asset_api(502), PUB_DB)
     expect_match(r$log, fix, fixed = TRUE)
     expect_true(any(grepl(fix, readLines(summary), fixed = TRUE)))
@@ -522,7 +650,7 @@ test_that("gh_cli passes each argument through intact and reports the exit statu
 run_publish_script <- function(out, ..., repo = PUB_REPO) {
   root <- normalizePath(test_path("..", ".."))
   withr::local_dir(root)
-  withr::local_envvar(GH_REPO = repo, GITHUB_STEP_SUMMARY = "")
+  withr::local_envvar(GH_REPO = repo, GITHUB_STEP_SUMMARY = "", PUBLISH_PAUSE = "0")
   res <- suppressWarnings(system2(file.path(R.home("bin"), "Rscript"),
                                   c("scripts/publish.R", shQuote(c(out, ...))),
                                   stdout = TRUE, stderr = TRUE))
@@ -553,7 +681,7 @@ test_that("the script does nothing unless it is given a release, and a file to p
 })
 
 test_that("the script exits 1 and prints the recovery command when it stops", {
-  gh <- local_fake_gh(list("incoming-counts.db.part" = "only copy"))
+  gh <- local_fake_gh(leftover(PUB_DB, "only copy"))
   r <- run_publish_script(local_out(), "current", PUB_DB, PUB_MAN)
   expect_identical(r$status, 1L)
   expect_match(r$output, sprintf("gh api -X PATCH %s -f name=%s", asset_api(501), PUB_DB),
@@ -565,22 +693,56 @@ test_that("the script exits 1 and prints the recovery command when it stops", {
 
 FINISH_STEP <- "Finish what an earlier run left undone"
 
-test_that("the workflow finishes an earlier run's publish before it reads the release", {
+# The steps of update.yml that call `what`: for each the lines of its job, of its step, and of the job
+# above it. Comments are left out.
+workflow_steps <- function(what) {
   wf <- readLines(test_path("..", "..", ".github", "workflows", "update.yml"))
-  wf[grepl("^ *#", wf)] <- ""
-  at <- which(wf == paste("      - name:", FINISH_STEP))
-  expect_length(at, 1L)
-  steps <- grep("^      - |^  \\S", wf)
-  step <- seq(at, min(steps[steps > at]) - 1L)
-  uses <- grep("gh release (view|download)|scripts/(update|publish)[.]R", wf)
-  expect_gt(min(setdiff(uses, step)), at)
-  # It has the token and the repository from its own env or from the job's.
-  job  <- max(grep("^  \\S", wf[seq_len(at)]))
-  head <- seq(job, max(which(wf[seq_len(at)] == "    steps:")))
-  env  <- trimws(wf[c(head, step)])
-  expect_true("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}" %in% env)
-  expect_true("GH_REPO: ${{ github.repository }}" %in% env)
-  expect_false(any(grepl("continue-on-error|[|][|]", wf[step])))
+  wf <- wf[!grepl("^ *#", wf)]
+  jobs  <- grep("^  [a-z_-]+:$", wf)
+  steps <- grep("^      - ", wf)
+  ends  <- c(steps, jobs, length(wf) + 1L)
+  from  <- unique(vapply(grep(what, wf), function(i) max(steps[steps <= i]), 0L))
+  lapply(from, function(i) {
+    job <- max(jobs[jobs < i])
+    list(at = i, head = wf[job:(min(steps[steps > job]) - 1L)], above = wf[job:(i - 1L)],
+         step = wf[i:(min(ends[ends > i]) - 1L)])
+  })
+}
+
+test_that("the workflow finishes an earlier run's publish before it reads the release", {
+  finish <- Filter(function(s) any(s$step == paste("      - name:", FINISH_STEP)), workflow_steps("--finish"))
+  expect_length(finish, 1L)
+  # It fails the job when it fails.
+  expect_false(any(grepl("continue-on-error|[|][|]", finish[[1]]$step)))
+  reads <- workflow_steps("gh release (view|download)|scripts/update[.]R|scripts/publish[.]R [^-]")
+  expect_gt(min(vapply(reads, `[[`, 0L, "at")), finish[[1]]$at)
+})
+
+test_that("every step that calls the script has what it needs", {
+  wf <- readLines(test_path("..", "..", ".github", "workflows", "update.yml"))
+  steps <- workflow_steps("scripts/publish[.]R")
+  expect_gte(length(steps), 2L)
+  for (s in steps) {
+    name <- trimws(s$step[1])
+    has <- function(lines, what) expect_true(any(grepl(what, lines)), label = paste(name, "|", what))
+    has(s$above, "uses: actions/checkout@")
+    has(s$above, "uses: r-lib/actions/setup-r@|container: rocker/r2u")
+    has(c(s$head, s$step), "^ +GH_TOKEN: [$][{][{] secrets[.]GITHUB_TOKEN [}][}]$")
+    has(c(s$head, s$step), "^ +GH_REPO: [$][{][{] github[.]repository [}][}]$")
+    # The job's own permissions, if it names any, take the place of the workflow's.
+    own <- "    permissions:" %in% s$head
+    has(if (own) s$head else wf[seq_len(which(wf == "jobs:"))],
+        if (own) "^      contents: write$" else "^  contents: write$")
+  }
+})
+
+# As a missing description, a test of the publishing that breaks must not cost the day.
+test_that("the daily job skips the tests of the publishing, and test.yml runs them", {
+  suite <- workflow_steps("Rscript tests/testthat[.]R")
+  for (s in suite) expect_true('          SKIP_PUBLISH_TESTS: "true"' %in% s$step)
+  test_yml <- readLines(test_path("..", "..", ".github", "workflows", "test.yml"))
+  expect_true(any(grepl("Rscript tests/testthat[.]R", test_yml)))
+  expect_false(any(grepl("^ *SKIP_PUBLISH_TESTS *:", test_yml)))
 })
 
 test_that("that step puts the file in place, and fails the job when it cannot", {
