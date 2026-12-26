@@ -82,7 +82,7 @@ check_shard_not_shrunk <- function(shard, new, published) {
 gh_release_exists <- function(gh, repo, tries = 3L, wait = 3) {
   for (i in seq_len(tries)) {
     r <- gh(c("api", "-i", sprintf("repos/%s/releases/tags/current", repo)))
-    code <- regmatches(r$output, regexpr("(?<=^HTTP/\\d\\.\\d )\\d{3}", r$output, perl = TRUE))
+    code <- regmatches(r$output, regexpr("(?<=^HTTP/\\d\\.\\d |^HTTP/\\d )\\d{3}", r$output, perl = TRUE))
     if (identical(code, "200")) return(TRUE)
     if (identical(code, "404")) {
       v <- gh(c("release", "view", "current", "--repo", repo))

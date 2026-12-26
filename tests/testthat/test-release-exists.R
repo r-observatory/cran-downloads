@@ -8,12 +8,13 @@
     kind <- args[1]
     assign(kind, asked[[kind]] + 1L, envir = asked)
     out <- if (kind == "api") api[min(asked$api, length(api))] else view
-    list(status = if (out %in% c("HTTP/2.0 200 OK", "a draft")) 0L else 1L, output = out)
+    list(status = if (out %in% c("HTTP/2.0 200 OK", "HTTP/2 200", "a draft")) 0L else 1L, output = out)
   })
 }
 
 test_that("the HTTP status says whether the release exists", {
   expect_true(gh_release_exists(.gh("HTTP/2.0 200 OK")$ask, "o/r", wait = 0))
+  expect_true(gh_release_exists(.gh("HTTP/2 200")$ask, "o/r", wait = 0))
   expect_false(gh_release_exists(.gh("HTTP/2.0 404 Not Found")$ask, "o/r", wait = 0))
   expect_true(gh_release_exists(.gh("HTTP/2.0 404 Not Found", "a draft")$ask, "o/r", wait = 0))
 })
