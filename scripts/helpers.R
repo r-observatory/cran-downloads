@@ -380,6 +380,22 @@ export_summary_shard <- function(path, summary) {
   invisible(NULL)
 }
 
+#' Write data_dictionary, the descriptions kept in `csv`, into each database
+#' file of `paths`. A fault is a warning: it must not cost the day.
+describe_files <- function(paths, csv) {
+  tryCatch({
+    rows <- read_dictionary(csv)
+    for (path in paths) {
+      con <- DBI::dbConnect(RSQLite::SQLite(), path)
+      tryCatch(write_dictionary(con, rows), finally = DBI::dbDisconnect(con))
+    }
+    cat("  ", nrow(rows), " descriptions in ", length(paths), " files\n", sep = "")
+  }, error = function(e) {
+    cat("::warning::data_dictionary not written: ", conditionMessage(e), "\n", sep = "")
+  })
+  invisible(NULL)
+}
+
 # ---------------------------------------------------------------------------
 # cranlogs fetch + repair scheduling
 # ---------------------------------------------------------------------------

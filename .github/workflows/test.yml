@@ -23,6 +23,9 @@ jobs:
             any::jsonlite
             any::testthat
             any::DBI
+            any::withr
+            any::yaml
 
+      # Without SKIP_DICTIONARY_TEST: a column without a description stops here.
       - name: Run tests
         run: Rscript tests/testthat.R
