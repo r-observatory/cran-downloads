@@ -61,29 +61,36 @@ BACKFILL_REQUEST           <- parse_backfill_request(Sys.getenv("BACKFILL_PACKAG
                                                      Sys.Date() - 1L)
 
 # ---------------------------------------------------------------------------
-# Helper: download one asset from the rolling "current" GH release.
-# Returns the exit status (0 = success, non-zero = failure / release absent).
+# Helpers: ask gh about the rolling "current" release.
 # ---------------------------------------------------------------------------
-gh_download <- function(pattern, dir) {
-  res <- system2("gh",
-    c("release", "download", "current",
-      "--repo", "r-observatory/cran-downloads",
-      "--pattern", pattern,
-      "--dir", dir,
-      "--clobber"),
-    stdout = TRUE, stderr = TRUE)
-  attr(res, "status") %||% 0L
+PUBLISH_REPO <- "r-observatory/cran-downloads"
+
+gh <- function(args) {
+  out <- suppressWarnings(system2("gh", args, stdout = TRUE, stderr = TRUE))
+  list(status = as.integer(attr(out, "status") %||% 0L), output = as.character(out))
 }
 
-# Asset names on the "current" release; stops when they cannot be listed.
+# Whether the release exists. Only the very first run finds none.
+RELEASED <- gh_release_exists(gh, PUBLISH_REPO)
+
+# Download one asset. Returns the exit status (0 = success), after three tries
+# unless the release does not have the asset.
+gh_download <- function(pattern, dir) {
+  for (i in 1:3) {
+    r <- gh(c("release", "download", "current", "--repo", PUBLISH_REPO,
+              "--pattern", pattern, "--dir", dir, "--clobber"))
+    if (r$status == 0L || any(grepl("no assets match", r$output, fixed = TRUE))) break
+    if (i < 3) Sys.sleep(5 * i)
+  }
+  r$status
+}
+
+# Asset names on the release; stops when they cannot be listed.
 gh_release_assets <- function() {
-  res <- suppressWarnings(system2("gh",
-    c("release", "view", "current",
-      "--repo", "r-observatory/cran-downloads",
-      "--json", "assets",
-      "--jq", shQuote(".assets[].name")),
-    stdout = TRUE, stderr = TRUE))
-  release_asset_names(res, attr(res, "status") %||% 0L)
+  if (!RELEASED) return(character(0))
+  r <- gh(c("release", "view", "current", "--repo", PUBLISH_REPO,
+            "--json", "assets", "--jq", shQuote(".assets[].name")))
+  release_asset_names(r$output, r$status)
 }
 
 # ===========================================================================
@@ -92,9 +99,10 @@ gh_release_assets <- function() {
 # ===========================================================================
 cat("=== 1. Discover and pull shards ===\n")
 
-recent_status <- gh_download("downloads-recent.db", out_dir)
+recent_status <- if (RELEASED) gh_download("downloads-recent.db", out_dir) else 1L
 recent_path   <- file.path(out_dir, "downloads-recent.db")
 recent_present <- file.exists(recent_path)
+check_recent_pulled(RELEASED, recent_present, recent_status)
 
 if (!recent_present) {
   cat("  No prior 'current' release found — initializing from scratch\n")

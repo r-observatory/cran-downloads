@@ -73,11 +73,43 @@ check_shard_not_shrunk <- function(shard, new, published) {
   invisible(TRUE)
 }
 
-#' Asset names from `gh release view --json assets --jq '.assets[].name'`. A
-#' release that does not exist yet has none; any other failure stops the run.
+#' Whether the `current` release exists. A run that took a failed request for "no
+#' release" would start over and publish over the history. gh is no help there: it
+#' prints "release not found" also when only its first request failed. So the HTTP
+#' status decides: 200 is yes, and 404 is no unless gh knows the release as a
+#' draft. Anything else is asked again and then stops the run. `gh` takes the
+#' arguments and returns list(status, output).
+gh_release_exists <- function(gh, repo, tries = 3L, wait = 3) {
+  for (i in seq_len(tries)) {
+    r <- gh(c("api", "-i", sprintf("repos/%s/releases/tags/current", repo)))
+    code <- regmatches(r$output, regexpr("(?<=^HTTP/\\d\\.\\d |^HTTP/\\d )\\d{3}", r$output, perl = TRUE))
+    if (identical(code, "200")) return(TRUE)
+    if (identical(code, "404")) {
+      v <- gh(c("release", "view", "current", "--repo", repo))
+      if (identical(v$status, 0L)) return(TRUE)
+      if (any(grepl("release not found", v$output, fixed = TRUE))) return(FALSE)
+    }
+    if (i < tries) Sys.sleep(wait * i)
+  }
+  stop("could not tell whether the current release exists: gh exited ", r$status, ": ",
+       paste(utils::tail(r$output, 2L), collapse = " "), call. = FALSE)
+}
+
+#' Stop when the release exists but its downloads-recent.db did not download. A
+#' run without it would publish a recent window and totals that lack days, and
+#' the next run would start from those.
+check_recent_pulled <- function(released, present, status = 0L) {
+  if (released && (!present || status != 0L)) {
+    stop("downloads-recent.db is on the release but could not be downloaded (gh exit ",
+         status, "); stopping before anything is published", call. = FALSE)
+  }
+  invisible(TRUE)
+}
+
+#' Asset names from `gh release view --json assets --jq '.assets[].name'` of a
+#' release that exists. Any failure stops the run.
 release_asset_names <- function(output, status) {
   if (status == 0L) return(output[nzchar(output)])
-  if (any(grepl("release not found", output, fixed = TRUE))) return(character(0))
   stop("could not list the assets on the release (gh exit ", status,
        "); stopping before a year shard is replaced unchecked", call. = FALSE)
 }
