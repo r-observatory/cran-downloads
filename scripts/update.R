@@ -102,7 +102,7 @@ cat("=== 1. Discover and pull shards ===\n")
 recent_status <- if (RELEASED) gh_download("downloads-recent.db", out_dir) else 1L
 recent_path   <- file.path(out_dir, "downloads-recent.db")
 recent_present <- file.exists(recent_path)
-check_recent_pulled(RELEASED, recent_present, recent_status, PUBLISH_REPO, gh_release_assets)
+check_recent_pulled(RELEASED, recent_present, recent_status, gh_release_assets)
 
 if (!recent_present) {
   cat("  No prior 'current' release found — initializing from scratch\n")

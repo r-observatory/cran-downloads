@@ -30,19 +30,23 @@ local_out <- function(env = parent.frame()) {
 OLD_RELEASE <- list("counts.db" = "old database", "manifest.json" = "{\"old\": true}")
 
 no_pause <- function(n) invisible(NULL)
-publish <- function(out, tag = "current", files = c(PUB_DB, PUB_MAN), ...) {
+with_log <- function(expr) {
   seen <- new.env()
   seen$msgs <- character(0)
-  status <- withCallingHandlers(
-    publish_release(out, repo = PUB_REPO, tag = tag, files = files, pause = no_pause, ...),
-    message = function(m) {
-      seen$msgs <- c(seen$msgs, conditionMessage(m))
-      invokeRestart("muffleMessage")
-    })
+  status <- withCallingHandlers(expr, message = function(m) {
+    seen$msgs <- c(seen$msgs, conditionMessage(m))
+    invokeRestart("muffleMessage")
+  })
   list(status = status, log = paste(seen$msgs, collapse = ""))
 }
+publish <- function(out, tag = "current", files = c(PUB_DB, PUB_MAN), ...) {
+  with_log(publish_release(out, repo = PUB_REPO, tag = tag, files = files, pause = no_pause, ...))
+}
+finish <- function(tag = "current", ...) {
+  with_log(finish_release(repo = PUB_REPO, tag = tag, pause = no_pause, ...))
+}
 
-id_call     <- function(tag = "current") sprintf("api repos/%s/releases/tags/%s --jq .id", PUB_REPO, tag)
+id_call     <- function(tag = "current") sprintf("api -i repos/%s/releases/tags/%s --jq .id", PUB_REPO, tag)
 list_call   <- sprintf("api --paginate repos/%s/releases/77/assets?per_page=100 --jq %s",
                        PUB_REPO, PUBLISH_ASSET_JQ)
 asset_api   <- function(id) sprintf("repos/%s/releases/assets/%s", PUB_REPO, id)
@@ -137,14 +141,21 @@ test_that("a failed upload deletes nothing", {
   expect_match(r$log, "counts.db was not touched", fixed = TRUE)
 })
 
-test_that("an upload that does not match the local file deletes nothing", {
+# Left on the release, the next run could take it for a whole file and put it in place.
+test_that("an upload that does not match the local file is removed, and the old file stays", {
   gh <- local_fake_gh(OLD_RELEASE, fail = "upload-short")
   out <- local_out()
   r <- publish(out)
   expect_identical(r$status, 1L)
-  expect_identical(writes(gh$calls()), upload_call(out, PUB_DB_TEMP))
+  expect_identical(writes(gh$calls()), c(upload_call(out, PUB_DB_TEMP), delete_call(503)))
+  expect_setequal(gh$names(), c(PUB_DB, PUB_MAN))
   expect_equal(gh$text(PUB_DB), "old database")
-  expect_match(r$log, "nothing was deleted", fixed = TRUE)
+  expect_match(r$log, "counts.db was not touched", fixed = TRUE)
+
+  gh <- local_fake_gh(OLD_RELEASE, fail = c("upload-short", "DELETE"))
+  r <- publish(local_out(), files = PUB_NEW)
+  expect_identical(r$status, 1L)
+  expect_match(r$log, paste("gh api -X DELETE", asset_api(503)), fixed = TRUE)
 })
 
 test_that("a failed rename after the delete leaves the upload on the release and gives the recovery command", {
@@ -368,6 +379,130 @@ test_that("a missing output file or repository stops the run before gh is called
   expect_length(gh$calls(), 0L)
 })
 
+test_that("a request for the release that fails is made again, and one that does not exist stops the run", {
+  gh <- local_fake_gh(OLD_RELEASE, fail = "release-once")
+  expect_identical(publish(local_out())$status, 0L)
+  expect_identical(gh$calls()[1:3], c(id_call(), id_call(), list_call))
+
+  gh <- local_fake_gh(release = FALSE)
+  r <- publish(local_out())
+  expect_identical(r$status, 1L)
+  expect_identical(gh$calls(), id_call())
+  expect_match(r$log, "there is no release 'current'", fixed = TRUE)
+})
+
+# ---- finishing what an earlier run left undone ----
+
+# Such a run deleted the old file and stopped before it renamed the new one.
+LEFT_RELEASE <- list("manifest.json" = "{\"old\": true}", "incoming-counts.db.part" = "whole database")
+
+test_that("a whole upload left without its final asset is put in place, and nothing else is touched", {
+  gh <- local_fake_gh(LEFT_RELEASE)
+  r <- finish()
+  expect_identical(r$status, 0L)
+  expect_identical(gh$calls(), c(id_call(), list_call, rename_call(502, PUB_DB), list_call))
+  expect_setequal(gh$names(), c(PUB_DB, PUB_MAN))
+  expect_equal(gh$text(PUB_DB), "whole database")
+  expect_match(r$log, "incoming-counts.db.part (asset 502), left by an earlier run, is now counts.db",
+               fixed = TRUE)
+})
+
+test_that("every such upload is put in place, whatever its file, and the publish then goes on", {
+  gh <- local_fake_gh(c(LEFT_RELEASE, list("incoming-counts-2026.db.part" = "last year",
+                                           "incoming-counts-2027.db.part" = "this year")))
+  expect_identical(finish()$status, 0L)
+  expect_setequal(gh$names(), c(PUB_DB, PUB_MAN, "counts-2026.db", PUB_NEW))
+  expect_equal(gh$text("counts-2026.db"), "last year")
+  expect_equal(gh$text(PUB_NEW), "this year")
+  expect_identical(publish(local_out())$status, 0L)
+  expect_setequal(gh$names(), c(PUB_DB, PUB_MAN, "counts-2026.db", PUB_NEW))
+  expect_equal(gh$text(PUB_DB), "new database")
+  expect_equal(gh$text("counts-2026.db"), "last year")
+})
+
+test_that("a run that stopped at its rename is finished by the next one", {
+  for (files in list(c(PUB_DB, PUB_MAN), c(PUB_MAN, PUB_DB), c(PUB_NEW, PUB_MAN))) {
+    gh <- local_fake_gh(OLD_RELEASE, fail = "PATCH")
+    expect_identical(publish(local_out(), files = files)$status, 1L)
+    expect_false(files[1] %in% gh$names())
+    gh$fail(character(0))
+    expect_identical(finish()$status, 0L)
+    expect_setequal(gh$names(), union(c(PUB_DB, PUB_MAN), files[1]))
+    expect_match(gh$text(files[1]), "new", fixed = TRUE)
+  }
+})
+
+test_that("with no release yet, or nothing left, it ends at once without a word", {
+  gh <- local_fake_gh(release = FALSE)
+  expect_identical(finish(), list(status = 0L, log = ""))
+  expect_identical(gh$calls(), id_call())
+
+  gh <- local_fake_gh(OLD_RELEASE)
+  expect_identical(finish("snapshot-2026-11"), list(status = 0L, log = ""))
+  expect_identical(gh$calls(), c(id_call("snapshot-2026-11"), list_call))
+})
+
+# The next publish removes these, except the last pair: nobody can tell which of the two is right.
+test_that("an unfinished upload, an empty one, one whose file is in place and one of two are left alone", {
+  left <- function(release, ...) {
+    gh <- local_fake_gh(release, ...)
+    before <- gh$names()
+    expect_identical(finish(), list(status = 0L, log = ""))
+    expect_length(writes(gh$calls()), 0L)
+    expect_identical(gh$names(), before)
+  }
+  left(LEFT_RELEASE, states = list("incoming-counts.db.part" = "starter"))
+  left(list("manifest.json" = "{}", "incoming-counts.db.part" = ""))
+  left(c(OLD_RELEASE, list("incoming-counts.db.part" = "stale")))
+  left(c(LEFT_RELEASE, LEFT_RELEASE[2]))
+})
+
+test_that("an empty upload left without its final asset does not stop the publish", {
+  gh <- local_fake_gh(list("manifest.json" = "{}", "incoming-counts.db.part" = ""))
+  expect_identical(publish(local_out())$status, 0L)
+  expect_setequal(gh$names(), c(PUB_DB, PUB_MAN))
+  expect_equal(gh$text(PUB_DB), "new database")
+})
+
+test_that("a file that cannot be put in place fails the step, with the command", {
+  for (op in c("PATCH", "PATCH-noop")) {
+    gh <- local_fake_gh(LEFT_RELEASE, fail = op)
+    summary <- withr::local_tempfile()
+    r <- finish(summary_path = summary)
+    expect_identical(r$status, 1L)
+    expect_identical(unique(writes(gh$calls())), rename_call(502, PUB_DB))
+    expect_equal(gh$text(PUB_DB_TEMP), "whole database")
+    fix <- sprintf("gh api -X PATCH %s -f name=%s", asset_api(502), PUB_DB)
+    expect_match(r$log, fix, fixed = TRUE)
+    expect_true(any(grepl(fix, readLines(summary), fixed = TRUE)))
+  }
+})
+
+test_that("the listing decides whether the file is in place", {
+  for (op in c("PATCH-lost", "PATCH-once", "late")) {
+    gh <- local_fake_gh(LEFT_RELEASE, fail = op)
+    expect_identical(finish()$status, 0L)
+    expect_setequal(gh$names(), c(PUB_DB, PUB_MAN))
+  }
+})
+
+# Taken for "no release yet" or "nothing left", it would let the run go on without the file.
+test_that("a request that fails is made again, and is never taken for a release without leftovers", {
+  for (op in c("release-once", "list-once")) {
+    gh <- local_fake_gh(LEFT_RELEASE, fail = op)
+    expect_identical(finish()$status, 0L)
+    expect_setequal(gh$names(), c(PUB_DB, PUB_MAN))
+  }
+  for (op in c("release", "release-502", "list")) {
+    gh <- local_fake_gh(LEFT_RELEASE, fail = op)
+    r <- finish()
+    expect_identical(r$status, 1L)
+    expect_length(writes(gh$calls()), 0L)
+    expect_match(r$log, "could not (read the id of release 'current'|list the release assets)")
+  }
+  expect_identical(suppressMessages(finish_release(repo = "", tag = "current", pause = no_pause)), 1L)
+})
+
 test_that("gh_cli passes each argument through intact and reports the exit status", {
   bin <- withr::local_tempdir()
   writeLines(c("#!/bin/sh", "for a in \"$@\"; do printf '%s\\n' \"$a\"; done",
@@ -405,12 +540,14 @@ test_that("the script puts the files on the release it is given and exits 0", {
   expect_equal(gh$text(PUB_MAN), "{\"new\": true}")
 })
 
-test_that("the script does nothing unless it is given a release and a file", {
+test_that("the script does nothing unless it is given a release, and a file to publish", {
   gh <- local_fake_gh(OLD_RELEASE)
-  for (args in list(character(0), "current")) {
-    r <- do.call(run_publish_script, as.list(c(local_out(), args)))
+  for (args in list("out", c("out", "current"), "--finish", c("--finish", ""),
+                    c("--finish", "current", PUB_DB))) {
+    r <- do.call(run_publish_script, as.list(args))
     expect_identical(r$status, 2L)
     expect_match(r$output, "scripts/publish.R OUT_DIR TAG FILE", fixed = TRUE)
+    expect_match(r$output, "scripts/publish.R --finish TAG", fixed = TRUE)
   }
   expect_length(gh$calls(), 0L)
 })
@@ -422,4 +559,45 @@ test_that("the script exits 1 and prints the recovery command when it stops", {
   expect_match(r$output, sprintf("gh api -X PATCH %s -f name=%s", asset_api(501), PUB_DB),
                fixed = TRUE)
   expect_identical(run_publish_script(local_out(), "current", PUB_DB, repo = "")$status, 1L)
+})
+
+# ---- the step of update.yml that does so before the release is read ----
+
+FINISH_STEP <- "Finish what an earlier run left undone"
+
+test_that("the workflow finishes an earlier run's publish before it reads the release", {
+  wf <- readLines(test_path("..", "..", ".github", "workflows", "update.yml"))
+  wf[grepl("^ *#", wf)] <- ""
+  at <- which(wf == paste("      - name:", FINISH_STEP))
+  expect_length(at, 1L)
+  steps <- grep("^      - |^  \\S", wf)
+  step <- seq(at, min(steps[steps > at]) - 1L)
+  uses <- grep("gh release (view|download)|scripts/(update|publish)[.]R", wf)
+  expect_gt(min(setdiff(uses, step)), at)
+  # It has the token and the repository from its own env or from the job's.
+  job  <- max(grep("^  \\S", wf[seq_len(at)]))
+  head <- seq(job, max(which(wf[seq_len(at)] == "    steps:")))
+  env  <- trimws(wf[c(head, step)])
+  expect_true("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}" %in% env)
+  expect_true("GH_REPO: ${{ github.repository }}" %in% env)
+  expect_false(any(grepl("continue-on-error|[|][|]", wf[step])))
+})
+
+test_that("that step puts the file in place, and fails the job when it cannot", {
+  withr::local_envvar(PUBLIC_TAG = "current")  # cran-coverage names its release that way
+  gh <- local_fake_gh(LEFT_RELEASE)
+  r <- run_step(FINISH_STEP, local_checkout())
+  expect_identical(r$status, 0L)
+  expect_identical(gh$calls()[1], id_call())
+  expect_setequal(gh$names(), c(PUB_DB, PUB_MAN))
+
+  # The script waits between its tries, so the step runs here with one that does not.
+  gh <- local_fake_gh(LEFT_RELEASE, fail = "PATCH")
+  root <- local_checkout()
+  script <- file.path(root, "scripts", "publish.R")
+  writeLines(gsub("Sys.sleep(20 * n)", "NULL", readLines(script), fixed = TRUE), script)
+  r <- run_step(FINISH_STEP, root)
+  expect_gt(r$status, 0L)
+  expect_match(r$log, sprintf("gh api -X PATCH %s -f name=%s", asset_api(502), PUB_DB),
+               fixed = TRUE, all = FALSE)
 })

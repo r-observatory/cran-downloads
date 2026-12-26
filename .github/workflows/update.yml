@@ -87,6 +87,15 @@ jobs:
           r-version: "release"
           use-public-rspm: true
 
+      # An earlier run may have stopped between deleting an old file and renaming the
+      # new one. That one is then on the release under a temporary name, and is put
+      # in place here, before anything reads the release.
+      - name: Finish what an earlier run left undone
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: Rscript scripts/publish.R --finish current
+
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
           packages: |

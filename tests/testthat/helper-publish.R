@@ -6,17 +6,19 @@ PUB_REPO <- "o/r"
 
 # The fake release: assets/<id> holds an asset's bytes and names/<id> its name.
 # An operation listed in `fail` exits 1: "release", "list", "upload", "DELETE",
-# "PATCH". "upload-<name>" fails the upload of that one file, "DELETE-<id>" the
-# delete of that one asset. "upload-short" stores other bytes and exits 0,
-# "upload-half" leaves an unfinished asset and exits 1, "DELETE-lost" deletes and
-# exits 1, "PATCH-noop" exits 0 without renaming, "PATCH-lost" renames and exits
-# 1. With "late" the first listing after each upload and rename is the one from
-# before it.
+# "PATCH". "release-once", "list-once" and "PATCH-once" fail the first time only,
+# and "release-502" answers with that status. "upload-<name>" fails the upload of
+# that one file, "DELETE-<id>" the delete of that one asset. "upload-short"
+# stores other bytes and exits 0, "upload-half" leaves an unfinished asset and
+# exits 1, "DELETE-lost" deletes and exits 1, "PATCH-noop" exits 0 without
+# renaming, "PATCH-lost" renames and exits 1. With "late" the first listing after
+# each upload and rename is the one from before it.
 FAKE_GH <- c(
   "#!/bin/sh",
   "d=\"$FAKE_GH_DIR\"",
   "printf '%s\\n' \"$*\" >> \"$d/calls.log\"",
   "fails() { [ -f \"$d/fail\" ] && grep -qx \"$1\" \"$d/fail\"; }",
+  "once() { fails \"$1-once\" && [ ! -f \"$d/$1.failed\" ] && : > \"$d/$1.failed\"; }",
   "taken() { cat \"$d\"/names/* 2>/dev/null | grep -qx \"$1\"; }",
   "sha() {",
   "  if command -v sha256sum >/dev/null 2>&1; then sha256sum \"$1\" | cut -d' ' -f1",
@@ -38,16 +40,22 @@ FAKE_GH <- c(
   "  'release create') rm \"$d/no-release\"; exit $? ;;",
   "  'release edit') exit 0 ;;",
   "  'release download')",
+  "    while [ $# -gt 0 ]; do",
+  "      case \"$1\" in --pattern) want=\"$2\" ;; --dir) to=\"$2\" ;; esac",
+  "      shift",
+  "    done",
   "    for f in \"$d\"/names/*; do",
-  "      [ \"$4 $6\" = '--pattern --dir' ] && [ \"$(cat \"$f\")\" = \"$5\" ] || continue",
-  "      mkdir -p \"$7\"; cp \"$d/assets/$(basename \"$f\")\" \"$7/$5\"; exit 0",
+  "      [ \"$(cat \"$f\")\" = \"$want\" ] || continue",
+  "      mkdir -p \"$to\"; cp \"$d/assets/$(basename \"$f\")\" \"$to/$want\"; exit 0",
   "    done",
   "    echo 'no assets match the file pattern' >&2; exit 1 ;;",
-  "  'api repos/'*'/releases/tags/'*)",
-  "    if fails release || [ -f \"$d/no-release\" ]; then exit 1; fi",
-  "    echo 77; exit 0 ;;",
+  "  'api -i')",
+  "    if fails release || once release; then exit 1; fi",
+  "    if fails release-502; then printf 'HTTP/2.0 502 Bad Gateway\\r\\n\\r\\n'; exit 1; fi",
+  "    if [ -f \"$d/no-release\" ]; then printf 'HTTP/2.0 404 Not Found\\r\\n\\r\\n'; exit 1; fi",
+  "    printf 'HTTP/2.0 200 OK\\r\\nServer: github.com\\r\\n\\r\\n77\\n'; exit 0 ;;",
   "  'api --paginate')",
-  "    if fails list; then exit 1; fi",
+  "    if fails list || once list; then exit 1; fi",
   "    if [ -f \"$d/stale\" ]; then cat \"$d/stale\"; rm \"$d/stale\"; else listing; fi",
   "    exit 0 ;;",
   "  'release upload')",
@@ -72,7 +80,7 @@ FAKE_GH <- c(
   "      exit 0",
   "    fi",
   "    if [ \"$3\" = PATCH ]; then",
-  "      if fails PATCH; then exit 1; fi",
+  "      if fails PATCH || once PATCH; then exit 1; fi",
   "      if fails PATCH-noop; then exit 0; fi",
   "      new=${6#name=}",
   "      if taken \"$new\"; then exit 1; fi",
@@ -137,7 +145,8 @@ workflow_script <- function(name, file = "update.yml") {
   wf <- readLines(testthat::test_path("..", "..", ".github", "workflows", file))
   at <- which(wf == paste("      - name:", name))
   stopifnot(length(at) == 1L)
-  run <- at + which(wf[-seq_len(at)] == "        run: |")[1]
+  run <- at + grep("^        run: ", wf[-seq_len(at)])[1]
+  if (wf[run] != "        run: |") return(sub("^        run: ", "", wf[run]))
   body <- wf[-seq_len(run)]
   end <- which(nzchar(body) & !startsWith(body, strrep(" ", 10)))[1]
   sub("^ {10}", "", if (is.na(end)) body else body[seq_len(end - 1L)])

@@ -2,11 +2,14 @@
 # scripts/publish.R: puts this run's files on a release without ever taking the old ones off first.
 # Run: GH_REPO=owner/repo Rscript scripts/publish.R OUT_DIR TAG FILE...
 # The files go up in the order given: the manifest last, so it is never there before its files.
+# And before anything is read from the release: GH_REPO=owner/repo Rscript scripts/publish.R --finish TAG
 #
 # `gh release upload --clobber` deletes each old asset and then uploads its replacement. When the
 # upload fails, the release has neither, and the next run cannot read what it starts from:
 # cran-subjects lost its database that way on 2026-11-25. Here a file goes up under a temporary name
 # and is compared with the local one, and only then is the old asset deleted and the upload renamed.
+# A run that stops between those two leaves the file under its temporary name. --finish renames it at
+# the start of the next run, so that nobody has to.
 #
 # The same file in every stream that has it. file_sha256() is the stream's own.
 
@@ -30,13 +33,19 @@ rename_cmd <- function(repo, id, name) {
   sprintf("gh api -X PATCH %s -f name=%s", asset_path(repo, id), name)
 }
 
-release_id <- function(gh, repo, tag) {
-  r <- gh(c("api", sprintf("repos/%s/releases/tags/%s", repo, tag), "--jq", ".id"))
-  id <- trimws(r$out)
-  if (!identical(r$status, 0L) || length(id) != 1L || !grepl("^[0-9]+$", id)) {
-    stop(sprintf("could not read the id of release '%s'", tag))
+#' The id of the release. gh exits 1 both when there is no such release and when
+#' the request failed, so the HTTP status decides.
+#' @return the id, or NULL when the release does not exist.
+release_id <- function(gh, repo, tag, attempts, pause) {
+  for (i in seq_len(attempts)) {
+    if (i > 1L) pause(i - 1L)
+    r <- gh(c("api", "-i", sprintf("repos/%s/releases/tags/%s", repo, tag), "--jq", ".id"))
+    code <- sub("^HTTP/[0-9.]+ ([0-9]{3}).*$", "\\1", r$out[1L])
+    id <- trimws(r$out[length(r$out)])
+    if (identical(code, "404")) return(NULL)
+    if (identical(r$status, 0L) && identical(code, "200") && grepl("^[0-9]+$", id)) return(id)
   }
-  id
+  stop(sprintf("could not read the id of release '%s'", tag))
 }
 
 #' Every asset on the release, half made ones included (the assets API lists
@@ -74,14 +83,36 @@ delete_asset <- function(gh, repo, rid, id, attempts, pause) {
   await_assets(gh, repo, rid, function(a) !any(a$id == id), attempts, pause)$ok
 }
 
-#' Before any write: removes what earlier runs left under a temporary name, and
-#' stops when a whole upload is there without its final asset. That one may hold
-#' the only copy of what the next file must build on. It looks at every such
-#' name on the release: a run after New Year no longer publishes the old year.
-clear_leftover_uploads <- function(gh, repo, rid, assets, attempts, pause) {
+#' Rename one asset, again when it fails. The listing decides: a rename can take
+#' effect and still report a failure.
+#' @return list(ok = shown(assets) holds, said = a rename reported success).
+rename_asset <- function(gh, repo, rid, id, name, shown, attempts, pause) {
+  said <- FALSE
+  for (i in seq_len(attempts)) {
+    if (i > 1L) pause(i - 1L)
+    said <- identical(gh(c("api", "-X", "PATCH", asset_path(repo, id), "-f",
+                           paste0("name=", name)))$status, 0L)
+    if (said) break
+  }
+  list(ok = await_assets(gh, repo, rid, shown, attempts, pause)$ok, said = said)
+}
+
+#' What earlier runs left under a temporary name. `final` is the name each was
+#' to get, and `lost` says that it is whole and the release has no such file: it
+#' may hold the only copy of what the next run builds on. This looks at every
+#' such name: a run after New Year no longer publishes the old year.
+leftover_uploads <- function(assets) {
   left <- assets[grepl("^incoming-.+[.]part$", assets$name), , drop = FALSE]
   left$final <- sub("^incoming-(.+)[.]part$", "\\1", left$name)
-  lost <- left[left$state == "uploaded" & !(left$final %in% assets$name), , drop = FALSE]
+  left$lost  <- left$state == "uploaded" & left$size > 0 & !(left$final %in% assets$name)
+  left
+}
+
+#' Before any write: removes what earlier runs left, and stops at a lost file.
+#' --finish puts those in place when a run starts, so this is the second net.
+clear_leftover_uploads <- function(gh, repo, rid, assets, attempts, pause) {
+  left <- leftover_uploads(assets)
+  lost <- left[left$lost, , drop = FALSE]
   if (nrow(lost) > 0L) {
     stop(paste(sprintf(paste0("%s (asset %s) is on the release and %s is not: an earlier run stopped ",
                               "before renaming its upload. Nothing was changed. Put it in place with:\n  %s"),
@@ -121,7 +152,12 @@ swap_asset <- function(gh, repo, rid, tag, file, final, attempts = 3L,
   chk <- await_assets(gh, repo, rid, function(a) same(a, temp, NULL, size, digest),
                       attempts, pause)
   if (!chk$ok) {
-    stop(sprintf("the release does not show %s matching the local file; nothing was deleted.", temp))
+    # One that is there and differs must go: the next run could take it for a whole file.
+    bad  <- chk$assets$id[chk$assets$name == temp]
+    kept <- bad[!vapply(bad, function(id) delete_asset(gh, repo, rid, id, attempts, pause), NA)]
+    stop(sprintf("the release does not show %s matching the local file; %s was not touched.%s",
+                 temp, final,
+                 if (length(kept)) paste0(" Delete the upload with:\n  ", delete_cmd(repo, kept[1L])) else ""))
   }
   up  <- chk$assets[chk$assets$name == temp, , drop = FALSE]
   old <- chk$assets[chk$assets$name == final, , drop = FALSE]
@@ -137,35 +173,70 @@ swap_asset <- function(gh, repo, rid, tag, file, final, attempts = 3L,
                    rename_cmd(repo, up$id, final)))
     }
   }
-  renamed <- FALSE
-  for (i in seq_len(attempts)) {
-    if (i > 1L) pause(i - 1L)
-    if (identical(gh(c("api", "-X", "PATCH", asset_path(repo, up$id), "-f",
-                       paste0("name=", final)))$status, 0L)) {
-      renamed <- TRUE
-      break
-    }
-  }
-  # The listing decides: a rename can take effect and still report a failure.
-  done <- await_assets(gh, repo, rid, function(a) {
+  done <- rename_asset(gh, repo, rid, up$id, final, function(a) {
     same(a, final, up$id, size, digest) && !any(a$name == temp) && !any(a$id %in% old$id)
   }, attempts, pause)
-  if (!done$ok && !renamed) {
+  if (!done$ok && !done$said) {
     stop(sprintf(paste0("renaming %s (asset %s) to %s failed%s. %s is left on the release and ",
-                        "holds the full file. Recover with:\n  %s"),
+                        "holds the full file. The next run puts it in place; to do it now:\n  %s"),
                  temp, up$id, final,
                  if (nrow(old) == 1L) sprintf(" after the old %s (asset %s) was deleted", final, old$id) else "",
                  temp, rename_cmd(repo, up$id, final)))
   }
   if (!done$ok) {
     stop(sprintf(paste0("after the rename the release does not show %s as asset %s (%s bytes, %s). ",
-                        "Asset %s holds the full file; if it is still named %s, recover with:\n  %s"),
+                        "Asset %s holds the full file; if it is still named %s, the next run puts it ",
+                        "in place; to do it now:\n  %s"),
                  final, up$id, format(size, scientific = FALSE), digest, up$id, temp,
                  rename_cmd(repo, up$id, final)))
   }
   message(sprintf("%s is now asset %s (%s bytes, %s)", final, up$id,
                   format(size, scientific = FALSE), digest))
   invisible(up$id)
+}
+
+# Says in the log and in the job summary why a mode stopped, and gives its exit status.
+report_stop <- function(e, title, summary_path) {
+  msg <- conditionMessage(e)
+  message("publish stopped: ", msg)
+  if (nzchar(summary_path)) {
+    cat(paste("##", title), "", "```", msg, "```", file = summary_path, sep = "\n", append = TRUE)
+  }
+  1L
+}
+
+#' Put in place what an earlier run left whole on the release without its final
+#' asset, so that this run reads what that one published. Everything else stays
+#' for the next publish to remove, also two of one name: nobody can tell which
+#' is right. With no such release yet, or nothing left, nothing happens.
+#' @return 0 on success, 1 when a file is not in place or the release cannot be read.
+finish_release <- function(repo, tag, gh = gh_cli, attempts = 3L,
+                           pause = function(n) Sys.sleep(20 * n), summary_path = "") {
+  tryCatch({
+    if (!nzchar(repo)) stop("GH_REPO is not set")
+    rid <- release_id(gh, repo, tag, attempts, pause)
+    if (is.null(rid)) return(0L)
+    now <- await_assets(gh, repo, rid, function(a) TRUE, attempts, pause)
+    if (!now$ok) stop("could not list the release assets")
+    left <- leftover_uploads(now$assets)
+    left <- left[left$lost & !(left$name %in% left$name[duplicated(left$name)]), , drop = FALSE]
+    for (i in seq_len(nrow(left))) {
+      id <- left$id[i]
+      final <- left$final[i]
+      done <- rename_asset(gh, repo, rid, id, final, function(a) any(a$id == id & a$name == final),
+                           attempts, pause)
+      if (!done$ok) {
+        stop(sprintf(paste0("an earlier run left %s (asset %s) whole on the release and no %s, and ",
+                            "renaming it failed. This run stops before it reads the release. ",
+                            "Put it in place with:\n  %s"),
+                     left$name[i], id, final, rename_cmd(repo, id, final)))
+      }
+      message(sprintf("%s (asset %s), left by an earlier run, is now %s", left$name[i], id, final))
+    }
+    0L
+  }, error = function(e) {
+    report_stop(e, sprintf("Finishing an earlier publish to the %s release stopped", tag), summary_path)
+  })
 }
 
 #' Publish out_dir's files to the release, one swap each, in the order given.
@@ -181,7 +252,8 @@ publish_release <- function(out_dir, repo, tag, files, gh = gh_cli, attempts = 3
     if (!all(file.exists(paths))) {
       stop("nothing to publish, missing: ", paste(paths[!file.exists(paths)], collapse = " "))
     }
-    rid <- release_id(gh, repo, tag)
+    rid <- release_id(gh, repo, tag, attempts, pause)
+    if (is.null(rid)) stop(sprintf("there is no release '%s'", tag))
     clear_leftover_uploads(gh, repo, rid, list_release_assets(gh, repo, rid), attempts, pause)
     unlink(stage, recursive = TRUE)
     dir.create(stage, recursive = TRUE)
@@ -193,21 +265,21 @@ publish_release <- function(out_dir, repo, tag, files, gh = gh_cli, attempts = 3
     }
     0L
   }, error = function(e) {
-    msg <- conditionMessage(e)
-    message("publish stopped: ", msg)
-    if (nzchar(summary_path)) {
-      cat(sprintf("## Publish to the %s release stopped", tag), "", "```", msg, "```",
-          file = summary_path, sep = "\n", append = TRUE)
-    }
-    1L
+    report_stop(e, sprintf("Publish to the %s release stopped", tag), summary_path)
   })
 }
 
 if (sys.nframe() == 0L) {
   args <- commandArgs(trailingOnly = TRUE)
-  if (length(args) < 3L) {
-    message("usage: GH_REPO=owner/repo Rscript scripts/publish.R OUT_DIR TAG FILE...")
+  finish <- identical(args[1L], "--finish")
+  if (!all(nzchar(args)) || (if (finish) length(args) != 2L else length(args) < 3L)) {
+    message("usage: GH_REPO=owner/repo Rscript scripts/publish.R OUT_DIR TAG FILE...\n",
+            "       GH_REPO=owner/repo Rscript scripts/publish.R --finish TAG")
     quit(save = "no", status = 2L)
+  }
+  if (finish) {
+    quit(save = "no", status = finish_release(
+      repo = Sys.getenv("GH_REPO"), tag = args[2L], summary_path = Sys.getenv("GITHUB_STEP_SUMMARY")))
   }
   file_arg <- sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE))
   script_dir <- if (length(file_arg) == 1L) dirname(normalizePath(file_arg)) else "scripts"
