@@ -97,13 +97,24 @@ gh_release_exists <- function(gh, repo, tries = 3L, wait = 3) {
 
 #' Stop when the release exists but its downloads-recent.db did not download. A
 #' run without it would publish a recent window and totals that lack days, and
-#' the next run would start from those.
-check_recent_pulled <- function(released, present, status = 0L) {
-  if (released && (!present || status != 0L)) {
-    stop("downloads-recent.db is on the release but could not be downloaded (gh exit ",
-         status, "); stopping before anything is published", call. = FALSE)
-  }
-  invisible(TRUE)
+#' the next run would start from those. Only then `list_assets()`, which returns
+#' the asset names of the release, is asked whether the file is there,
+#' so that the message can say what to do.
+check_recent_pulled <- function(released, present, status, list_assets) {
+  if (!released || (present && status == 0L)) return(invisible(TRUE))
+  assets <- tryCatch(list_assets(), error = function(e) NULL)
+  failed <- paste0("could not be downloaded (gh exit ", status, ")")
+  again  <- "stopping before anything is published. Run the workflow again."
+  stop("downloads-recent.db ",
+    if (is.null(assets)) {
+      paste0(failed, ", nor could the files on the release be listed; ", again)
+    } else if ("downloads-recent.db" %in% assets) {
+      paste0("is on the release but ", failed, "; ", again)
+    } else {
+      paste0("is not on the release; stopping before one that lacks days takes its place. ",
+             "Build it from the year shards and upload it: the README says how, under ",
+             "\"For maintainers\".")
+    }, call. = FALSE)
 }
 
 #' Asset names from `gh release view --json assets --jq '.assets[].name'` of a

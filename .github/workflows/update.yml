@@ -87,6 +87,15 @@ jobs:
           r-version: "release"
           use-public-rspm: true
 
+      # An earlier run may have stopped between deleting an old file and renaming the
+      # new one. That one is then on the release under a temporary name, and is put
+      # in place here, before anything reads the release.
+      - name: Finish what an earlier run left undone
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: Rscript scripts/publish.R --finish current
+
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
           packages: |
@@ -101,6 +110,8 @@ jobs:
         env:
           # A missing description must not cost the day; test.yml fails on it.
           SKIP_DICTIONARY_TEST: "true"
+          # Nor must a test of the publishing that a new runner image breaks.
+          SKIP_PUBLISH_TESTS: "true"
         run: Rscript tests/testthat.R
 
       - name: Run update script
@@ -112,9 +123,13 @@ jobs:
           mkdir -p out
           Rscript scripts/update.R out/
 
+      # scripts/publish.R uploads each file under a temporary name, checks it, and
+      # only then deletes the old one, so a failed call never leaves the release
+      # without a file the next run starts from.
       - name: Publish changed shards to "current" release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
 
@@ -127,15 +142,18 @@ jobs:
               --latest
           fi
 
+          # The manifest last, so a failed upload leaves the prior one in place.
+          FILES=()
           CHANGED=$(jq -r '.changed_shards[]' out/manifest.json)
-          for asset in $CHANGED manifest.json; do
+          for asset in $CHANGED; do
             if [ -f "out/$asset" ]; then
-              echo "Uploading $asset..."
-              gh release upload current "out/$asset" --clobber
+              FILES+=("$asset")
             else
               echo "WARNING: $asset listed in manifest but not present on disk"
             fi
           done
+          FILES+=(manifest.json)
+          Rscript scripts/publish.R out current "${FILES[@]}"
 
       - name: Update last run timestamp
         continue-on-error: true

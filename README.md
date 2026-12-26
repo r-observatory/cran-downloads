@@ -238,3 +238,18 @@ gh workflow run update.yml --repo r-observatory/cran-downloads \
 ```
 
 The run fetches those packages from `backfill_from` to yesterday after the daily fetch, inside the 45-minute budget it shares with the repair pass, and republishes every year shard from `backfill_from` on. The repair pass leaves alone the years loaded only for the request. `manifest.json` records the request under `summary.backfill_request`, with the rows it wrote and whether the budget ran out first. A request the budget cuts off keeps the rows fetched so far but is not resumed: the same dispatch starts again from `backfill_from`.
+
+### When a file is missing from the release
+
+`scripts/publish.R` puts each file on the release under the temporary name `incoming-<file>.<start of its sha256>.part`, and deletes the old one only when the new one is whole. A run that stops before it has renamed the new file fails, and the next run starts by renaming it. The year shards go up before `downloads-recent.db`, so a run that stops between them loses no day.
+
+Every run starts from `downloads-recent.db`, and stops when the release does not have it. Then build it again from the year shards of the last 400 days (until early February there are three):
+
+```bash
+gh release download current --repo r-observatory/cran-downloads \
+  --pattern downloads-2025.db --pattern downloads-2026.db
+cp downloads-2026.db downloads-recent.db
+sqlite3 downloads-recent.db "ATTACH 'downloads-2025.db' AS y;
+  INSERT INTO downloads_daily SELECT * FROM y.downloads_daily WHERE date >= date('now', '-400 days');"
+gh release upload current downloads-recent.db --repo r-observatory/cran-downloads
+```
