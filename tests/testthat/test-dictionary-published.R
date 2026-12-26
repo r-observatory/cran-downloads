@@ -8,6 +8,7 @@ if (!exists("read_dictionary", mode = "function")) {
 # should not make exits 3.
 .gh_stub <- r"---[#!/bin/sh
 case "$1 $2 $3 $6" in
+  "api -i repos/"*) echo "HTTP/2.0 200 OK" ;;
   "release download current --pattern")
     [ -f "$STUB_RELEASE/$7" ] || { echo "no assets match" >&2; exit 1; }
     cp "$STUB_RELEASE/$7" "$9" ;;

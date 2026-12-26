@@ -16,7 +16,7 @@
 "backfill_state","","The pipeline's own note of how far back it had fetched older days step by step. In downloads-recent.db.","","","Computed here"
 "backfill_state","key","Name of the note. The only one is backfill_frontier.","","","Computed here"
 "backfill_state","value","For backfill_frontier: the earliest day the fetch in steps had reached. That fetch was switched off on 27 June 2026, when the years back to 2012 had been fetched in one go. So the value no longer changes and does not say where the data begins.","date","","Computed here"
-"repair_ledger","","The pipeline's own list of days it fetched again, kept since 2026-09-28. Days with fewer than 20,000 packages are fetched again, at most once a week as long as their number of packages stays the same. One row per day; rows are never removed. In downloads-recent.db.","","","Computed here"
+"repair_ledger","","The pipeline's own list of days it fetched again, kept since 2026-09-28. Days with fewer than 20,000 packages are fetched again, at most once a week as long as their number of packages stays the same. The run looks for them in about the last 400 days and in this table, then in the whole calendar year of each day it found; earlier years are left alone. One row per day; rows are never removed. In downloads-recent.db.","","","Computed here"
 "repair_ledger","date","The day whose downloads were fetched again.","date","","Computed here"
 "repair_ledger","attempted_on","Day of the last run that fetched it again.","UTC date","","Computed here"
 "repair_ledger","pkg_count","Number of packages with downloads on that day, as stored after that run.","packages","","Computed here from downloads_daily"
